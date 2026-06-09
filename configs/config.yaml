@@ -161,6 +161,16 @@ deep_learning:
     dropout: 0.2
     dense_units: 32
 
+  wavenet:
+    enabled: true
+    blocks: 3
+    layers_per_block: 5
+    filters: 32 
+    kernel_size: 2
+    learning_rate: 0.0001 
+    epochs: 100
+    batch_size: 32
+
 # Reproducibility
 seed: 42
 

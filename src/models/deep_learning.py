@@ -202,6 +202,181 @@ def _run_deep_model(
 
         keras.backend.clear_session()
 
+def WaveNetBlock(input_layer, dilation_rate, filters, kernel_size):
+    """
+    Một khối WaveNet cơ bản gồm: Tích chập giãn cách nhân quả -> ReLU -> Residual Connection.
+    """
+    from keras import layers, Model
+    x = layers.Conv1D(
+        filters=filters,
+        kernel_size=kernel_size,
+        dilation_rate=dilation_rate,
+        padding='causal',
+        activation='relu'
+    )(input_layer)
+
+    # 2. 1x1 Convolution để điều chỉnh số lượng filter
+    x = layers.Conv1D(filters=filters, kernel_size=1, padding='same')(x)
+
+    # 3. Residual Connection [3]
+    return layers.Add()([input_layer, x])
+
+def build_wavenet(input_shape, forecast_steps, config):
+    """
+    Xây dựng mô hình WaveNet hoàn chỉnh.
+    """
+    from keras import layers, Model
+    from keras.optimizers import Adam
+    inputs = layers.Input(shape=input_shape)
+    
+    # Lớp tích chập đầu tiên để khớp số filters
+    x = layers.Conv1D(filters=config['filters'], kernel_size=1, padding='causal')(inputs)
+
+    # Paper mô tả có 3 blocks, mỗi block 5 lớp giãn cách (1, 2, 4, 8, 16) [4]
+    for _ in range(config['blocks']):
+        for i in range(config['layers_per_block']):
+            dilation_rate = 2**i
+            x = WaveNetBlock(x, dilation_rate, config['filters'], config['kernel_size'])
+
+    # Giai đoạn đầu ra (Head)
+    x = layers.ReLU()(x)
+    x = layers.Conv1D(filters=32, kernel_size=1)(x) # 1x1 convolution [3]
+    x = layers.Flatten()(x)
+    
+    # Lớp cuối: Hồi quy (dự báo trực tiếp giá trị) để khớp với pipeline của repo [5]
+    # (Paper gốc dùng Softmax 256 lớp để phân loại [3][6])
+    outputs = layers.Dense(forecast_steps)(x)
+
+    model = Model(inputs=inputs, outputs=outputs)
+    
+    # Adam Optimizer với learning rate 0.0001 theo paper [7]
+    optimizer = Adam(learning_rate=config['learning_rate'])
+    model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
+    
+    return model
+
+def run_wavenet(
+    datasets: dict[str, Any],
+    store: ResultStore,
+    cfg: dict[str, Any],
+) -> None:
+    """Orchestration cho mô hình WaveNet tương tự như LSTM/GRU, sử dụng tham số riêng."""
+    from keras.callbacks import EarlyStopping, ReduceLROnPlateau
+    import keras
+
+    dl_cfg = cfg.get("deep_learning", {})
+    # Lấy cấu hình riêng của wavenet từ config file
+    model_cfg = dl_cfg.get("wavenet", {})
+    
+    w = cfg["window"]
+    fc_steps = w["forecast_minutes"] // w["freq_minutes"]
+    name = "WAVENET"
+
+    def make_callbacks() -> list[Any]:
+        return [
+            EarlyStopping(
+                monitor="val_loss",
+                patience=dl_cfg.get("early_stopping_patience", 10),
+                restore_best_weights=True,
+            ),
+            ReduceLROnPlateau(
+                monitor="val_loss",
+                factor=dl_cfg.get("reduce_lr_factor", 0.5),
+                patience=dl_cfg.get("reduce_lr_patience", 5),
+                min_lr=dl_cfg.get("min_lr", 1e-6),
+            ),
+        ]
+
+    # Thiết lập các biến thể dữ liệu (giữ nguyên logic gốc của bạn)
+    deep_iter = [
+        (
+            v["tag"], v["X_train_3d"], v["X_test_3d"], v["y_train_s"],
+            v["y_test"], v["scaler"], v.get("feature_cols"), v.get("use_savgol")
+        )
+        for v in datasets.get("deep_variants", [])
+    ]
+
+    if not deep_iter:
+        deep_iter = [
+            ("with features", datasets["X_train_3d"], datasets["X_test_3d"], datasets["y_train_s"], datasets["y_test"], datasets["scaler_full"], datasets.get("full_feature_cols"), True),
+            ("baseline", datasets["X_train_3d_base"], datasets["X_test_3d_base"], datasets["y_train_s"], datasets["y_test"], datasets["scaler_base"], datasets.get("base_feature_cols"), True),
+        ]
+
+    for tag, X3d_tr, X3d_te, ytr_s, yte_orig, target_scaler, feature_cols, use_savgol in deep_iter:
+        logger.info("Training %s (%s) ...", name, tag)
+        n_folds = cfg.get("evaluation", {}).get("n_folds", 5)
+        shuffle = cfg.get("evaluation", {}).get("kfold_shuffle", False)
+        fold_metrics: list[dict[str, float]] = []
+        kf = KFold(n_splits=n_folds, shuffle=shuffle)
+
+        # --- Giai đoạn 1: Cross Validation ---
+        for fold_idx, (tr_idx, val_idx) in enumerate(kf.split(X3d_tr), start=1):
+            logger.info("  %s %s CV fold %d/%d", name, tag, fold_idx, n_folds)
+            fold_model = build_wavenet(
+                input_shape=(X3d_tr.shape[1], X3d_tr.shape[2]),
+                forecast_steps=fc_steps,
+                config=model_cfg
+            )
+            fold_model.fit(
+                X3d_tr[tr_idx], ytr_s[tr_idx],
+                epochs=model_cfg.get("epochs", 60),          # <--- ĐÃ SỬA: Lấy từ model_cfg (100)
+                batch_size=model_cfg.get("batch_size", 256),  # <--- ĐÃ SỬA: Lấy từ model_cfg (32)
+                validation_data=(X3d_tr[val_idx], ytr_s[val_idx]),
+                callbacks=make_callbacks(),
+                verbose=0,
+            )
+            val_preds_s = fold_model.predict(X3d_tr[val_idx], verbose=0)
+            val_preds = target_scaler.inverse_transform_y(val_preds_s)
+            val_actual = target_scaler.inverse_transform_y(ytr_s[val_idx])
+            fold_metrics.append(compute_all_metrics(val_actual, val_preds))
+            keras.backend.clear_session()
+
+        cv_metrics = {
+            f"cv_{metric}": float(np.mean([m[metric] for m in fold_metrics]))
+            for metric in fold_metrics[0]
+        }
+
+        # --- Giai đoạn 2: Train trên toàn bộ dữ liệu Train ---
+        model = build_wavenet(
+            input_shape=(X3d_tr.shape[1], X3d_tr.shape[2]),
+            forecast_steps=fc_steps,
+            config=model_cfg
+        )
+        model.fit(
+            X3d_tr, ytr_s,
+            epochs=model_cfg.get("epochs", 60),
+            batch_size=model_cfg.get("batch_size", 256), 
+            validation_split=dl_cfg.get("validation_split", 0.1), 
+            callbacks=make_callbacks(),
+            verbose=0,
+        )
+
+        # Dự báo trên tập Test
+        preds_s = model.predict(X3d_te, verbose=0)
+        preds = target_scaler.inverse_transform_y(preds_s)
+        test_metrics = compute_all_metrics(yte_orig, preds)
+
+        # Lưu Artifacts
+        model_dir = artifact_dir(cfg, name, tag)
+        model_path = model_dir / "model.keras"
+        model.save(model_path)
+        
+        metadata_path = save_pickle_artifact(
+            cfg, name, tag, "metadata.pkl",
+            {
+                "model_name": name,
+                "feature_tag": tag,
+                "scaler": target_scaler,
+                "feature_cols": feature_cols,
+                "use_savgol": use_savgol,
+                "input_shape": tuple(X3d_tr.shape[1:]),
+            },
+        )
+        logger.info("Saved %s (%s) model: %s", name, tag, model_path)
+        logger.info("Saved %s (%s) metadata: %s", name, tag, metadata_path)
+        
+        store.add(name, tag, cv_metrics, test_metrics, preds)
+        keras.backend.clear_session()
 
 def run_lstm(
     datasets: dict[str, Any],
